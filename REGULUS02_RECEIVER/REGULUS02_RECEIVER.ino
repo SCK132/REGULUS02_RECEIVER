@@ -3,58 +3,63 @@
 #include <esp_wifi.h>
 #include <esp_system.h>
 #include <esp_arduino_version.h>
-#include "Regulus02Protocol.h"
+#include "Regulus02ReceiverLink.h"
 
 namespace {
 constexpr uint8_t RadioChannel = 1;
 constexpr int ReceiveLed = 2;  // Freenove ESP32-WROVER
 constexpr uint8_t BroadcastAddress[] = {255, 255, 255, 255, 255, 255};
-constexpr size_t TelemetrySize = sizeof(Regulus02::Frame<Regulus02::Telemetry>);
 constexpr size_t GnssSize = sizeof(Regulus02::Frame<Regulus02::TelemetryWithGnss>);
 constexpr size_t CommandSize = sizeof(Regulus02::Frame<Regulus02::Command>);
 
 struct RadioPacket {
     uint8_t size;
+    uint8_t sourceMac[6];
     uint8_t bytes[GnssSize];
 };
 
 QueueHandle_t radioQueue = nullptr;
 uint8_t commandBuffer[CommandSize]{};
 size_t commandBytes = 0;
-bool radioReady = false;
+Regulus02::ReceiverLink receiverLink;
+esp_err_t radioInitError = ESP_FAIL;
 
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
-void receiveRadio(const esp_now_recv_info_t *, const uint8_t *bytes, int size) {
+void receiveRadio(const esp_now_recv_info_t *info, const uint8_t *bytes, int size) {
+    const uint8_t *sourceMac = info ? info->src_addr : nullptr;
 #else
-void receiveRadio(const uint8_t *, const uint8_t *bytes, int size) {
+void receiveRadio(const uint8_t *sourceMac, const uint8_t *bytes, int size) {
 #endif
-    if (!radioQueue || size < 0) return;
-    if (!Regulus02::valid(bytes, size, Regulus02::TelemetryKind, TelemetrySize) &&
-        !Regulus02::valid(bytes, size, Regulus02::GnssKind, GnssSize)) return;
+    if (!sourceMac || size < 0 || !receiverLink.acceptTelemetry(bytes, size)) return;
 
     RadioPacket packet{};
     packet.size = static_cast<uint8_t>(size);
+    memcpy(packet.sourceMac, sourceMac, sizeof(packet.sourceMac));
     memcpy(packet.bytes, bytes, size);
-    xQueueSend(radioQueue, &packet, 0);
+    if (xQueueSend(radioQueue, &packet, 0) != pdTRUE) receiverLink.recordQueueDrop();
 }
 
-bool startRadio() {
-    if (!WiFi.mode(WIFI_STA) ||
-        esp_wifi_set_channel(RadioChannel, WIFI_SECOND_CHAN_NONE) != ESP_OK ||
-        esp_now_init() != ESP_OK) return false;
+esp_err_t startRadio() {
+    if (!WiFi.mode(WIFI_STA)) return ESP_FAIL;
+    esp_err_t error = esp_wifi_set_channel(RadioChannel, WIFI_SECOND_CHAN_NONE);
+    if (error != ESP_OK) return error;
+    error = esp_now_init();
+    if (error != ESP_OK) return error;
 
     esp_now_peer_info_t peer{};
     memcpy(peer.peer_addr, BroadcastAddress, sizeof(BroadcastAddress));
     peer.channel = RadioChannel;
     peer.ifidx = WIFI_IF_STA;
-    return esp_now_add_peer(&peer) == ESP_OK &&
-           esp_now_register_recv_cb(receiveRadio) == ESP_OK;
+    error = esp_now_add_peer(&peer);
+    if (error != ESP_OK) return error;
+    return esp_now_register_recv_cb(receiveRadio);
 }
 
-bool forwardTelemetry() {
+bool forwardTelemetry(uint32_t now) {
     RadioPacket packet{};
     if (xQueueReceive(radioQueue, &packet, 0) != pdTRUE) return false;
-    Serial.write(packet.bytes, packet.size);
+    receiverLink.acknowledge(packet.sourceMac, packet.bytes, now);
+    if (Serial.write(packet.bytes, packet.size) == packet.size) receiverLink.recordForward();
     return true;
 }
 
@@ -81,6 +86,8 @@ void sendReceiverStatus() {
     const Regulus02::Receiver status{static_cast<uint8_t>(esp_reset_reason()), 0, 0, 0, 0, 0};
     const auto packet = Regulus02::frame(Regulus02::ReceiverKind, status);
     Serial.write(reinterpret_cast<const uint8_t *>(&packet), sizeof(packet));
+    const auto radio = receiverLink.status(radioInitError);
+    Serial.write(reinterpret_cast<const uint8_t *>(&radio), sizeof(radio));
 }
 }
 
@@ -88,7 +95,7 @@ void setup() {
     Serial.begin(115200);
     pinMode(ReceiveLed, OUTPUT);
     radioQueue = xQueueCreate(16, sizeof(RadioPacket));
-    radioReady = radioQueue && startRadio();
+    radioInitError = radioQueue ? startRadio() : ESP_ERR_NO_MEM;
 }
 
 void loop() {
@@ -99,12 +106,13 @@ void loop() {
         lastStatusMs = now;
         sendReceiverStatus();
     }
-    if (radioReady) {
-        for (int i = 0; i < 8 && forwardTelemetry(); ++i) lastPacketMs = now;
+    if (radioInitError == ESP_OK) {
+        for (int i = 0; i < 8 && forwardTelemetry(now); ++i) lastPacketMs = now;
         forwardCommands();
     }
-    const bool ledOn = radioReady ? lastPacketMs != 0 && now - lastPacketMs < 50
-                                  : (now / 250) % 2 != 0;
+    const bool recent = lastPacketMs != 0 && now - lastPacketMs < Regulus02::LinkTimeoutMs;
+    const bool ledOn = radioInitError == ESP_OK ? recent && Regulus02::linkLedOn(now)
+                                               : (now / 250) % 2 != 0;
     digitalWrite(ReceiveLed, ledOn ? HIGH : LOW);
     delay(1);
 }

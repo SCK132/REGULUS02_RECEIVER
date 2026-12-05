@@ -6,7 +6,17 @@
 namespace Regulus02 {
 constexpr uint8_t Magic = 0x52;
 constexpr uint8_t Version = 2;
-enum Kind : uint8_t { CommandKind = 1, TelemetryKind = 0x81, GnssKind = 0x82, ReceiverKind = 0x83 };
+enum Kind : uint8_t {
+    CommandKind = 1, LinkAckKind = 4,
+    TelemetryKind = 0x81, GnssKind = 0x82, ReceiverKind = 0x83, RadioStatusKind = 0x85
+};
+
+constexpr uint32_t LinkTimeoutMs = 2000;
+
+inline bool linkLedOn(uint32_t now) {
+    const uint32_t phase = now % 1500;
+    return phase < 100 || (phase >= 220 && phase < 320);
+}
 
 #pragma pack(push, 1)
 struct Header { uint8_t size, kind, magic, version; };
@@ -60,6 +70,16 @@ struct Gnss {
 };
 struct Command { uint8_t action; double latitude, longitude; };
 struct Receiver { uint8_t resetReason; double latitude, longitude; uint8_t satellites, valid, fix; };
+struct LinkAck {
+    uint32_t vehicleTimeMs;
+    uint16_t telemetrySequence;
+    uint8_t vehicleMac[6];
+};
+struct RadioStatus {
+    uint8_t channel;
+    int32_t initError;
+    uint32_t received, rejected, queueDrops, forwarded, ackQueued, ackFailed;
+};
 template<class Payload> struct Frame { Header header; Payload payload; uint8_t crc; };
 struct TelemetryWithGnss { Telemetry telemetry; Gnss gnss; };
 #pragma pack(pop)
@@ -68,6 +88,8 @@ static_assert(sizeof(Frame<Telemetry>) == 108, "telemetry layout");
 static_assert(sizeof(Frame<TelemetryWithGnss>) == 127, "GPS layout");
 static_assert(sizeof(Frame<Command>) == 22, "command layout");
 static_assert(sizeof(Frame<Receiver>) == 25, "receiver layout");
+static_assert(sizeof(Frame<LinkAck>) == 17, "link acknowledgment layout");
+static_assert(sizeof(Frame<RadioStatus>) == 34, "radio status layout");
 
 inline uint8_t crc8(const uint8_t *data, size_t length) {
     uint8_t crc = 0;
@@ -86,7 +108,7 @@ Frame<Payload> frame(Kind kind, const Payload &payload) {
 }
 
 inline bool valid(const uint8_t *data, size_t size, Kind kind, size_t expected) {
-    return data && size == expected && data[0] == size && data[1] == kind &&
+    return data && size >= sizeof(Header) + 1 && size == expected && data[0] == size && data[1] == kind &&
            data[2] == Magic && data[3] == Version && data[size - 1] == crc8(data, size - 1);
 }
 }
